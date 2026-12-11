@@ -1,5 +1,13 @@
-analysis_logs
-katago_bin
-**/__pycache__
+analysis_logs/
+katago_bin/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
 *.sgf
 *.txt

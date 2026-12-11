@@ -1,0 +1,453 @@
+"""Integration tests for AnalysisEngine and CLI using a mock KataGo binary."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+import textwrap
+
+import pytest
+from sgfmill import sgf
+
+from e_val import analysis_engine
+from e_val import analysis_query
+from e_val import cli
+from e_val import game as game_module
+from e_val import sgf_parser
+
+
+def _write_mock_katago(
+    tmp_path: pathlib.Path,
+    *,
+    mode: str = "normal",
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Creates an executable mock KataGo script, config, and model file."""
+    bin_dir = tmp_path / "katago_bin"
+    bin_dir.mkdir(exist_ok=True)
+    script = bin_dir / f"mock_katago_{mode}.py"
+    cfg = bin_dir / "analysis.cfg"
+    model = bin_dir / "kata1-b18c384-test.bin.gz"
+    cfg.write_text("# dummy config\n", encoding="utf-8")
+    model.write_bytes(b"dummy-model")
+
+    if mode == "normal":
+        body = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json
+            import sys
+
+            print("KataGo v1.14 mock starting...", file=sys.stderr, flush=True)
+            print(
+                "Started, ready to begin handling requests",
+                file=sys.stderr,
+                flush=True,
+            )
+
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                qid = req["id"]
+                turns = req.get("analyzeTurns", [0])
+                moves = req.get("moves", [])
+                init_pla = req.get("initialPlayer", "B")
+
+                # Interleave stderr log and warning to verify stream isolation.
+                print(
+                    f"Analyzing query {{qid}} ({{len(turns)}} turns)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                print(
+                    json.dumps({{
+                        "id": qid,
+                        "field": "rules",
+                        "warning": "mock informational warning",
+                    }}),
+                    flush=True,
+                )
+
+                # Emit results in reverse order + an interim isDuringSearch msg.
+                for turn in reversed(turns):
+                    if turn < len(moves):
+                        to_play = moves[turn][0]
+                    elif turn == 0:
+                        to_play = init_pla
+                    else:
+                        to_play = "W" if moves[turn - 1][0] == "B" else "B"
+
+                    interim = {{
+                        "id": qid,
+                        "turnNumber": turn,
+                        "isDuringSearch": True,
+                        "rootInfo": {{"winrate": 0.1, "scoreLead": -9.0}},
+                        "moveInfos": [],
+                    }}
+                    print(json.dumps(interim), flush=True)
+
+                    final = {{
+                        "id": qid,
+                        "turnNumber": turn,
+                        "isDuringSearch": False,
+                        "rootInfo": {{
+                            "currentPlayer": to_play,
+                            "winrate": 0.52,
+                            "scoreLead": 0.8,
+                            "visits": 100,
+                        }},
+                        "moveInfos": [
+                            {{
+                                "move": "C3",
+                                "order": 0,
+                                "visits": 80,
+                                "winrate": 0.55,
+                                "scoreLead": 1.3,
+                                "pv": ["C3", "G7"],
+                            }},
+                            {{
+                                "move": "G3",
+                                "order": 1,
+                                "visits": 20,
+                                "winrate": 0.49,
+                                "scoreLead": -0.2,
+                                "pv": ["G3"],
+                            }},
+                        ],
+                    }}
+                    print(json.dumps(final), flush=True)
+            """
+        )
+    elif mode == "crash_startup":
+        body = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys
+            print("Fatal: bad neural net file", file=sys.stderr, flush=True)
+            sys.exit(2)
+            """
+        )
+    elif mode == "error_response":
+        body = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json
+            import sys
+            print(
+                "Started, ready to begin handling requests",
+                file=sys.stderr,
+                flush=True,
+            )
+            for line in sys.stdin:
+                req = json.loads(line)
+                print(
+                    json.dumps({{
+                        "id": req["id"],
+                        "field": "komi",
+                        "error": "invalid mock komi",
+                    }}),
+                    flush=True,
+                )
+            """
+        )
+    elif mode == "timeout":
+        body = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys
+            import time
+            print("Loading weights slowly...", file=sys.stderr, flush=True)
+            time.sleep(30)
+            """
+        )
+    else:
+        raise ValueError(f"Unknown mock mode: {mode}")
+
+    script.write_text(body, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, cfg, model
+
+
+def test_find_model_path_auto_detection(tmp_path: pathlib.Path) -> None:
+    katago_dir = tmp_path / "engine"
+    katago_dir.mkdir()
+    fake_bin = katago_dir / "katago"
+    fake_bin.write_text("", encoding="utf-8")
+
+    # Supports g170 and kata1 models, preferring kata1.
+    g170 = katago_dir / "g170-b30.bin.gz"
+    g170.write_bytes(b"g170")
+    assert analysis_engine.find_model_path(None, fake_bin) == g170
+
+    kata1 = katago_dir / "kata1-b18.bin.gz"
+    kata1.write_bytes(b"kata1")
+    assert analysis_engine.find_model_path(None, fake_bin) == kata1
+
+
+def test_engine_normal_multi_turn_and_stream_isolation(
+    tmp_path: pathlib.Path,
+) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="normal")
+    parsed = sgf_parser.parse_sgf_bytes(b"(;GM[1]SZ[9];B[ee];W[cc];B[gg])")
+    game = game_module.Game.from_parsed(parsed)
+    query = analysis_query.AnalysisQuery("batch", game, turns=[1, 2, 3])
+    completed: list[int] = []
+
+    with analysis_engine.AnalysisEngine(katago, cfg, model) as engine:
+        engine.analyze(query, on_turn_complete=completed.append)
+
+    # Mock emitted in reverse order, all 3 turns captured, interim skipped!
+    assert completed == [3, 2, 1]
+    assert query.has_all_results()
+    assert query.result_for_turn(1)["rootInfo"]["winrate"] == 0.52
+
+
+def test_engine_startup_crash_does_not_hang(tmp_path: pathlib.Path) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="crash_startup")
+    with pytest.raises(
+        analysis_engine.AnalysisEngineError, match="bad neural net file"
+    ):
+        analysis_engine.AnalysisEngine(katago, cfg, model, startup_timeout=5.0)
+
+
+def test_engine_startup_timeout(tmp_path: pathlib.Path) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="timeout")
+    with pytest.raises(analysis_engine.AnalysisEngineError, match="Timed out"):
+        analysis_engine.AnalysisEngine(katago, cfg, model, startup_timeout=0.3)
+
+
+def test_engine_katago_error_json_raises(tmp_path: pathlib.Path) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="error_response")
+    parsed = sgf_parser.parse_sgf_bytes(b"(;GM[1]SZ[9];B[ee])")
+    game = game_module.Game.from_parsed(parsed)
+    query = analysis_query.AnalysisQuery("err_q", game, turns=[1])
+
+    with (
+        analysis_engine.AnalysisEngine(katago, cfg, model) as engine,
+        pytest.raises(
+            analysis_engine.AnalysisEngineError, match="invalid mock komi"
+        ),
+    ):
+        engine.analyze(query)
+
+
+def test_parse_move_specs() -> None:
+    assert cli.parse_move_specs(["5", "1-3", "2", "6-10:2"], 10) == [
+        5,
+        1,
+        2,
+        3,
+        6,
+        8,
+        10,
+    ]
+    with pytest.raises(ValueError, match="out of range"):
+        cli.parse_move_specs(["11"], 10)
+    with pytest.raises(ValueError, match="non-negative"):
+        cli.parse_move_specs(["-1"], 10)
+    with pytest.raises(ValueError, match="exceeds end"):
+        cli.parse_move_specs(["5-2"], 10)
+    with pytest.raises(ValueError, match="step"):
+        cli.parse_move_specs(["1-5:0"], 10)
+    with pytest.raises(ValueError, match="Invalid move"):
+        cli.parse_move_specs(["abc"], 10)
+
+
+def test_cli_dry_run_and_validation(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sgf_file = tmp_path / "sub.dir" / "my.game.sgf"
+    sgf_file.parent.mkdir()
+    sgf_file.write_bytes(
+        b"(;GM[1]SZ[9]PB[Alice]PW[Bob]RU[chinese]KM[7.5];B[ee];W[cc];B[gg])"
+    )
+
+    rc = cli.run(["--dry-run", str(sgf_file), "1-3:2"])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "Alice" in stdout
+    assert "9x9" in stdout
+    assert "Rules: chinese" in stdout
+    assert "Turns selected: 1, 3" in stdout
+
+    # Missing moves without --full-game fails fast without KataGo.
+    assert cli.run([str(sgf_file)]) == 1
+    # Combining --full-game and explicit moves fails fast.
+    assert cli.run(["--full-game", str(sgf_file), "1"]) == 1
+    # Out-of-range move fails fast.
+    assert cli.run([str(sgf_file), "99"]) == 1
+
+
+def test_cli_end_to_end_sgf_anki_and_midgame_setup(
+    tmp_path: pathlib.Path,
+) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="normal")
+
+    # Dot in directory name AND dot in filename to verify basename fix!
+    sgf_dir = tmp_path / "folder.v1"
+    sgf_dir.mkdir()
+    sgf_file = sgf_dir / "match.final.sgf"
+    sgf_file.write_bytes(b"(;GM[1]SZ[9]KM[6.5];B[ee];AB[cc]AE[ee];W[gg];B[cg])")
+
+    out_sgf = tmp_path / "out_sgf"
+    rc = cli.run(
+        [
+            "-k",
+            str(katago),
+            "-a",
+            str(cfg),
+            "-m",
+            str(model),
+            "--outDir",  # Verify legacy alias still works.
+            str(out_sgf),
+            "-t",
+            "--max-variations",
+            "1",
+            "--min-visits",
+            "50",
+            "--quiet",
+            str(sgf_file),
+            "1-3",
+        ]
+    )
+    assert rc == 0
+    for turn in (1, 2, 3):
+        expected = out_sgf / f"match.final_q{turn}.sgf"
+        assert expected.is_file()
+        parsed_out = sgf.Sgf_game.from_bytes(expected.read_bytes())
+        target = parsed_out.get_main_sequence()[1]
+        assert len(target) == 1
+        assert target[0].get_move()[1] == (2, 2)  # C3
+
+    # Full-game Anki deck export (auto-detecting model from katago parent dir!).
+    out_anki = tmp_path / "out_anki"
+    rc_anki = cli.run(
+        [
+            "-k",
+            str(katago),
+            "-a",
+            str(cfg),
+            "-o",
+            str(out_anki),
+            "-f",
+            "-v",
+            "--quiet",
+            str(sgf_file),
+        ]
+    )
+    assert rc_anki == 0
+    assert (out_anki / "match.final_q1_deck.txt").is_file()
+    assert (out_anki / "match.final_q2_deck.txt").is_file()
+    assert (out_anki / "match.final_q3_deck.txt").is_file()
+    # Ensure cwd didn't get polluted.
+    assert os.path.exists(model)
+
+
+def test_cli_edge_errors_and_ascii_move_specs(tmp_path: pathlib.Path) -> None:
+    sgf_file = tmp_path / "game.sgf"
+    sgf_file.write_bytes(b"(;GM[1]SZ[9];B[ee];W[cc])")
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="normal")
+
+    # --out-dir pointing to an existing regular file must fail cleanly (not
+    # raise an uncaught FileExistsError).
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("file", encoding="utf-8")
+    assert (
+        cli.run(
+            [
+                "-k",
+                str(katago),
+                "-a",
+                str(cfg),
+                "-m",
+                str(model),
+                "-o",
+                str(blocking_file),
+                "--quiet",
+                str(sgf_file),
+                "1",
+            ]
+        )
+        == 1
+    )
+
+    # Empty --out-dir, non-finite --startup-timeout, negative --game-index.
+    assert cli.run(["--dry-run", "-o", "", str(sgf_file)]) == 1
+    assert (
+        cli.run(["--dry-run", "--startup-timeout", "nan", str(sgf_file)]) == 1
+    )
+    assert (
+        cli.run(["--dry-run", "--startup-timeout", "inf", str(sgf_file)]) == 1
+    )
+    assert cli.run(["--dry-run", "--game-index", "-1", str(sgf_file)]) == 1
+
+    # Non-ASCII digits and '+' prefix rejected.
+    with pytest.raises(ValueError, match="Invalid move"):
+        cli.parse_move_specs(["+1"], 5)
+    with pytest.raises(ValueError, match="Invalid move"):
+        cli.parse_move_specs(["\u0661"], 5)
+
+
+def test_engine_rejects_invalid_timeout_and_guards_pipelined_queries(
+    tmp_path: pathlib.Path,
+) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="normal")
+    for bad_timeout in (float("nan"), float("inf"), 0.0, -1.0, 1e9):
+        with pytest.raises(ValueError, match="startup_timeout"):
+            analysis_engine.AnalysisEngine(
+                katago, cfg, model, startup_timeout=bad_timeout
+            )
+
+    parsed = sgf_parser.parse_sgf_bytes(b"(;GM[1]SZ[9];B[ee];W[cc])")
+    game = game_module.Game.from_parsed(parsed)
+    q1 = analysis_query.AnalysisQuery("q1", game, turns=[1])
+    q2 = analysis_query.AnalysisQuery("q2", game, turns=[2])
+    q2_turns: list[int] = []
+
+    with analysis_engine.AnalysisEngine(katago, cfg, model) as engine:
+        engine.submit_query(q1)
+        engine.analyze(q2, on_turn_complete=q2_turns.append)
+
+    # Callback for q2 must ONLY fire for q2's turn 2, never q1's turn 1.
+    assert q2_turns == [2]
+    assert q1.has_all_results()
+    assert q2.has_all_results()
+
+
+def test_entrypoint_script_and_module_execution_from_tmp(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    sgf_file = tmp_path / "sample.sgf"
+    sgf_file.write_bytes(b"(;GM[1]SZ[9]PB[A]PW[B];B[ee];W[cc])")
+
+    res_script = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "e-val.py"),
+            "--dry-run",
+            str(sgf_file),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_script.returncode == 0
+    assert "9x9" in res_script.stdout
+
+    env = dict(os.environ, PYTHONPATH=str(repo_root))
+    res_mod = subprocess.run(
+        [sys.executable, "-m", "e_val", "--dry-run", str(sgf_file)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_mod.returncode == 0
+    assert "9x9" in res_mod.stdout
