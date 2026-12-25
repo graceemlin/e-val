@@ -1,5 +1,7 @@
 # E-Val
 
+[![CI](https://github.com/graceemlin/e-val/actions/workflows/ci.yml/badge.svg)](https://github.com/graceemlin/e-val/actions/workflows/ci.yml)
+
 CLI tool to analyze Go (Baduk / Weiqi) SGF files with KataGo's Parallel
 Analysis Engine and export annotated variation SGFs or Anki study decks.
 
