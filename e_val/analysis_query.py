@@ -124,6 +124,22 @@ def _unset_properties(node: Any, prop_ids: Iterable[str]) -> None:
             node.unset(prop_id)
 
 
+def _validate_filename_stem(filename_stem: str) -> None:
+    """Checks that ``filename_stem`` is a single filename without separators."""
+    if (
+        not filename_stem
+        or filename_stem in (".", "..")
+        or "\x00" in filename_stem
+        or "/" in filename_stem
+        or "\\" in filename_stem
+        or pathlib.PureWindowsPath(filename_stem).drive
+    ):
+        raise ValueError(
+            "filename_stem must be a non-empty single filename without path "
+            f"separators, drive prefixes, or NUL bytes, got {filename_stem!r}."
+        )
+
+
 class AnalysisQuery:
     """Represents a KataGo analysis request and its exported SGF/Anki results.
 
@@ -642,10 +658,12 @@ class AnalysisQuery:
             Path to the written SGF file.
 
         Raises:
+            ValueError: If ``filename_stem`` is not a single filename.
             KeyError: If no KataGo result has been stored for ``turn``.
             OSError: If the directory cannot be created or file cannot be
                 written.
         """
+        _validate_filename_stem(filename_stem)
         out_path = pathlib.Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         target_file = out_path / f"{filename_stem}_q{turn}.sgf"
@@ -683,10 +701,12 @@ class AnalysisQuery:
             Path to the written Anki deck text file.
 
         Raises:
+            ValueError: If ``filename_stem`` is not a single filename.
             KeyError: If no KataGo result has been stored for ``turn``.
             OSError: If the directory cannot be created or file cannot be
                 written.
         """
+        _validate_filename_stem(filename_stem)
         out_path = pathlib.Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         target_file = out_path / f"{filename_stem}_q{turn}_deck.txt"

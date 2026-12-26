@@ -390,3 +390,25 @@ def test_query_validation_errors() -> None:
         analysis_query.AnalysisQuery("q", game, turns=[5])
     with pytest.raises(ValueError, match="no turns"):
         analysis_query.AnalysisQuery("q", game).to_dict()
+
+
+@pytest.mark.parametrize(
+    "bad_stem",
+    ["", ".", "..", "a/b", "a\\b", "../x", "..\\x", "/x", "C:x", "x\x00y"],
+)
+def test_write_rejects_invalid_filename_stem(
+    tmp_path: pathlib.Path, bad_stem: str
+) -> None:
+    parsed = sgf_parser.parse_sgf_bytes(b"(;GM[1]SZ[9];B[ee])")
+    game = game_module.Game.from_parsed(parsed)
+    query = analysis_query.AnalysisQuery("q", game, turns=[1])
+    query.set_result(1, _sample_result(current_player="W", turn_number=1))
+    out_dir = tmp_path / "out"
+
+    # Fails without the fix: raw stems could escape output_dir or be invalid.
+    with pytest.raises(ValueError, match="filename_stem"):
+        query.write_sgf(1, out_dir, bad_stem)
+    with pytest.raises(ValueError, match="filename_stem"):
+        query.write_anki(1, out_dir, bad_stem)
+    assert not out_dir.exists()
+    assert list(tmp_path.iterdir()) == []
