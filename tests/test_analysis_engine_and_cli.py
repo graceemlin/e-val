@@ -578,3 +578,45 @@ def test_cli_shares_resolved_katago_for_config_model_and_symlink(
             str(link_model),
         ]
     ]
+
+
+def test_parse_cli_args_intermixed_and_delimiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parser = cli.build_argument_parser()
+
+    # Fails without the fix: intermixed moves raised parse errors.
+    after_opt = cli._parse_cli_args(parser, ["g.sgf", "-o", "out", "10", "20"])
+    assert after_opt.sgf_file == "g.sgf"
+    assert after_opt.out_dir == "out"
+    assert list(getattr(after_opt, "moves", [])) == ["10", "20"]
+
+    split_opt = cli._parse_cli_args(parser, ["g.sgf", "10", "-o", "out", "20"])
+    assert split_opt.sgf_file == "g.sgf"
+    assert split_opt.out_dir == "out"
+    assert list(getattr(split_opt, "moves", [])) == ["10", "20"]
+
+    dash_help = cli._parse_cli_args(parser, ["--", "-h", "10"])
+    assert dash_help.sgf_file == "-h"
+    assert list(getattr(dash_help, "moves", [])) == ["10"]
+
+    opt_delim = cli._parse_cli_args(parser, ["-o", "out", "--", "-g.sgf", "10"])
+    assert opt_delim.out_dir == "out"
+    assert opt_delim.sgf_file == "-g.sgf"
+    assert list(getattr(opt_delim, "moves", [])) == ["10"]
+
+    with pytest.raises(SystemExit) as help_exc:
+        cli._parse_cli_args(parser, ["-h"])
+    assert help_exc.value.code == 0
+
+    neg_komi = cli._parse_cli_args(parser, ["--komi", "-0.5", "g.sgf"])
+    assert neg_komi.komi == -0.5
+    assert list(getattr(neg_komi, "moves", [])) == []
+
+    with pytest.raises(SystemExit) as mutex_exc:
+        cli._parse_cli_args(parser, ["--quiet", "--verbose", "g.sgf"])
+    assert mutex_exc.value.code != 0
+
+    monkeypatch.setattr(sys, "argv", ["e-val", "g.sgf", "-o", "out", "10"])
+    from_sys = cli._parse_cli_args(parser, None)
+    assert list(getattr(from_sys, "moves", [])) == ["10"]

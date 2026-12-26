@@ -537,6 +537,18 @@ def _execute_analysis(
     return written_files
 
 
+def _parse_cli_args(
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str] | None,
+) -> argparse.Namespace:
+    """Parses CLI arguments and keeps standalone ``--`` behavior."""
+    raw_args = sys.argv[1:] if argv is None else argv
+    if "--" in raw_args:
+        # parse_intermixed_args alters "--" on some Python 3.10-3.13 releases.
+        return parser.parse_args(raw_args)
+    return parser.parse_intermixed_args(raw_args)
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     """Executes the E-Val CLI workflow and returns a POSIX exit code.
 
@@ -548,7 +560,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         ``130`` on keyboard interrupt).
     """
     parser = build_argument_parser()
-    args = parser.parse_args(argv)
+    args = _parse_cli_args(parser, argv)
     moves: list[str] = list(getattr(args, "moves", []))
     _configure_logging(verbose=args.verbose, quiet=args.quiet)
 
