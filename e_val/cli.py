@@ -321,7 +321,10 @@ def _configure_logging(*, verbose: bool, quiet: bool) -> None:
 
 
 def _format_game_summary(
-    game: game_module.Game, turns: Sequence[int] | None
+    game: game_module.Game,
+    turns: Sequence[int] | None,
+    *,
+    model_path: pathlib.Path | None = None,
 ) -> str:
     """Formats a concise human-readable summary of a parsed Go game."""
     meta = game.metadata
@@ -350,6 +353,8 @@ def _format_game_summary(
         if len(turns) > 15:
             preview += f", ... ({len(turns)} total)"
         lines.append(f"Turns selected: {preview}")
+    if model_path is not None:
+        lines.append(f"Model: {model_path}")
     return "\n".join(lines)
 
 
@@ -503,16 +508,17 @@ def _execute_analysis(
     config_path = _resolve_default_config_path(
         args.analysis_config, katago_exec
     )
+    model_path = analysis_engine.find_model_path(args.model, katago_exec)
     written_files: list[pathlib.Path] = []
 
     if not args.quiet:
-        print(_format_game_summary(game, turns))
+        print(_format_game_summary(game, turns, model_path=model_path))
 
     with (
         analysis_engine.AnalysisEngine(
             katago_exec,
             config_path,
-            args.model,
+            model_path,
             startup_timeout=args.startup_timeout,
         ) as engine,
         tqdm.tqdm(

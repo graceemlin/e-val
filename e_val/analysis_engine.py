@@ -124,6 +124,14 @@ def find_model_path(
                 reverse=True,
             )
             if matches:
+                if len(matches) > 1:
+                    _LOGGER.warning(
+                        "Multiple KataGo models matched %s in %s; using %s. "
+                        "Pass -m/--model to select a specific file.",
+                        pattern,
+                        directory,
+                        matches[0],
+                    )
                 _LOGGER.info("Auto-detected KataGo model: %s", matches[0])
                 return matches[0]
 

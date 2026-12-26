@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 import stat
@@ -620,3 +621,82 @@ def test_parse_cli_args_intermixed_and_delimiter(
     monkeypatch.setattr(sys, "argv", ["e-val", "g.sgf", "-o", "out", "10"])
     from_sys = cli._parse_cli_args(parser, None)
     assert list(getattr(from_sys, "moves", [])) == ["10"]
+
+
+def test_model_selection_summary_and_ambiguous_warning(
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    katago, cfg, model_one = _write_mock_katago(tmp_path, mode="normal")
+    sgf_file = tmp_path / "game.sgf"
+    sgf_file.write_bytes(b"(;GM[1]SZ[9];B[ee])")
+    out_dir = tmp_path / "out"
+
+    # Explicit -m emits no ambiguity warning even when multiple models exist.
+    model_two = model_one.parent / "kata1-b6c96-test.bin.gz"
+    model_two.write_bytes(b"dummy-model-2")
+    with caplog.at_level(logging.WARNING):
+        chosen = analysis_engine.find_model_path(model_one, katago)
+    assert chosen == model_one
+    assert caplog.records == []
+
+    # Fails without the fix: single auto-selected model was not printed.
+    model_two.unlink()
+    rc = cli.run(
+        [
+            "-k",
+            str(katago),
+            "-a",
+            str(cfg),
+            "-o",
+            str(out_dir),
+            str(sgf_file),
+            "1",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert f"Model: {model_one}" in captured.out
+    assert "Multiple KataGo models" not in captured.err
+
+    # Quiet mode hides both the model summary line and warning logs.
+    model_two.write_bytes(b"dummy-model-2")
+    rc_quiet = cli.run(
+        [
+            "-k",
+            str(katago),
+            "-a",
+            str(cfg),
+            "-o",
+            str(out_dir),
+            "--quiet",
+            str(sgf_file),
+            "1",
+        ]
+    )
+    assert rc_quiet == 0
+    quiet_out = capsys.readouterr()
+    assert quiet_out.out == ""
+    assert quiet_out.err == ""
+
+    # Multiple matches warn one time, name the chosen file, and suggest -m.
+    rc_multi = cli.run(
+        [
+            "-k",
+            str(katago),
+            "-a",
+            str(cfg),
+            "-o",
+            str(out_dir),
+            str(sgf_file),
+            "1",
+        ]
+    )
+    assert rc_multi == 0
+    multi_out = capsys.readouterr()
+    assert f"Model: {model_two}" in multi_out.out
+    assert multi_out.err.count("Multiple KataGo models") == 1
+    assert str(model_two) in multi_out.err
+    assert "-m/--model" in multi_out.err
+    assert "weakest" not in multi_out.err.lower()
