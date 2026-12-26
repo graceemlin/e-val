@@ -41,36 +41,19 @@ SUPPORTED_RULES: tuple[str, ...] = (
 )
 
 _ENCODING_ALIASES: dict[str, str] = {
-    "ascii": "ascii",
-    "us-ascii": "ascii",
-    "utf8": "utf-8",
-    "utf-8": "utf-8",
-    "utf_8": "utf-8",
-    "latin1": "iso-8859-1",
-    "latin-1": "iso-8859-1",
-    "iso8859-1": "iso-8859-1",
-    "iso-8859-1": "iso-8859-1",
-    "iso_8859-1": "iso-8859-1",
-    "cp1252": "cp1252",
-    "windows-1252": "cp1252",
     "gb2312": "gb18030",
     "gb_2312-80": "gb18030",
     "gbk": "gb18030",
     "x-gbk": "gb18030",
-    "gb18030": "gb18030",
     "big5": "big5hkscs",
-    "big5-hkscs": "big5hkscs",
     "cp950": "big5hkscs",
     "shift_jis": "cp932",
     "shift-jis": "cp932",
     "sjis": "cp932",
-    "ms932": "cp932",
-    "cp932": "cp932",
     "euc-kr": "cp949",
     "euckr": "cp949",
     "ks_c_5601-1987": "cp949",
     "ksc5601": "cp949",
-    "cp949": "cp949",
 }
 
 _RULES_ALIASES: dict[str, str] = {
@@ -128,7 +111,6 @@ _FALLBACK_ENCODINGS: tuple[str, ...] = (
 _WESTERN_FALLBACK_ENCODINGS: tuple[str, ...] = (
     "utf-8",
     "iso-8859-1",
-    "cp1252",
 )
 
 
@@ -734,27 +716,22 @@ def _detect_non_uppercase_property_ids(game_bytes: bytes) -> list[str]:
     return found
 
 
-def _iter_coarse_property_values(
-    coarse_tree: Any,
-) -> list[tuple[str, bytes]]:
-    """Collects ``(prop_id, raw_bytes)`` across all nodes in a coarse tree."""
-    collected: list[tuple[str, bytes]] = []
+def _iter_coarse_property_values(coarse_tree: Any) -> list[bytes]:
+    """Collects raw property values across all nodes in a coarse tree."""
+    collected: list[bytes] = []
     stack = [coarse_tree]
     while stack:
         tree = stack.pop()
         for prop_map in tree.sequence:
-            for prop_id, values in prop_map.items():
-                for raw_val in values:
-                    collected.append((prop_id, raw_val))
+            for values in prop_map.values():
+                collected.extend(values)
         stack.extend(tree.children)
     return collected
 
 
-def _can_decode_all_properties(
-    prop_values: list[tuple[str, bytes]], encoding: str
-) -> bool:
+def _can_decode_all_properties(prop_values: list[bytes], encoding: str) -> bool:
     """Returns True if every property value in the tree decodes cleanly."""
-    for _, raw_val in prop_values:
+    for raw_val in prop_values:
         try:
             raw_val.decode(encoding)
         except UnicodeDecodeError:
@@ -762,12 +739,10 @@ def _can_decode_all_properties(
     return True
 
 
-def _has_3plus_byte_utf8_properties(
-    prop_values: list[tuple[str, bytes]],
-) -> bool:
+def _has_3plus_byte_utf8_properties(prop_values: list[bytes]) -> bool:
     """Returns True if all values are UTF-8 and at least one has >= 3 bytes."""
     found_3plus = False
-    for _, raw_val in prop_values:
+    for raw_val in prop_values:
         try:
             decoded = raw_val.decode("utf-8")
         except UnicodeDecodeError:
@@ -794,6 +769,7 @@ def _resolve_encoding(
     if root_props.get("CA"):
         raw_ca = root_props["CA"][0].decode("ascii", errors="replace").strip()
         normalized = _normalize_encoding_name(raw_ca)
+        is_western = False
         if normalized is not None:
             # Handle files re-saved as UTF-8 (with 3+ byte Unicode/CJK chars)
             # while retaining a stale legacy CA[...] header.
@@ -809,26 +785,20 @@ def _resolve_encoding(
                 f"Declared SGF charset CA[{raw_ca}] failed to decode text "
                 "properties; falling back to auto-detected encoding."
             )
-            has_cjk_pairs = any(
-                _has_adjacent_high_bytes(raw_val) for _, raw_val in prop_values
-            )
-            if normalized in _WESTERN_CODECS or not has_cjk_pairs:
-                fallbacks = _WESTERN_FALLBACK_ENCODINGS
-            else:
-                fallbacks = _FALLBACK_ENCODINGS
+            is_western = normalized in _WESTERN_CODECS
         else:
             warnings.append(
                 f"Unknown SGF charset CA[{raw_ca}]; falling back to "
                 "auto-detected encoding."
             )
-            has_cjk_pairs = any(
-                _has_adjacent_high_bytes(raw_val) for _, raw_val in prop_values
-            )
-            fallbacks = (
-                _FALLBACK_ENCODINGS
-                if has_cjk_pairs
-                else _WESTERN_FALLBACK_ENCODINGS
-            )
+
+        has_cjk_pairs = any(
+            _has_adjacent_high_bytes(raw_val) for raw_val in prop_values
+        )
+        if is_western or not has_cjk_pairs:
+            fallbacks = _WESTERN_FALLBACK_ENCODINGS
+        else:
+            fallbacks = _FALLBACK_ENCODINGS
 
         for candidate in fallbacks:
             if _can_decode_all_properties(prop_values, candidate):
@@ -843,7 +813,7 @@ def _resolve_encoding(
 
 
 def _normalize_sz_property(
-    root_props: dict[str, list[bytes]], warnings: list[str] | None
+    root_props: dict[str, list[bytes]], warnings: list[str]
 ) -> int:
     """Validates and normalizes ``SZ`` on a coarse root property map."""
     if not root_props.get("SZ"):
@@ -852,10 +822,7 @@ def _normalize_sz_property(
     raw_sz = root_props["SZ"][0].decode("ascii", errors="replace").strip()
     if not raw_sz:
         del root_props["SZ"]
-        if warnings is not None:
-            warnings.append(
-                "Empty SZ property in SGF root; defaulting to 19x19."
-            )
+        warnings.append("Empty SZ property in SGF root; defaulting to 19x19.")
         return DEFAULT_BOARD_SIZE
 
     if ":" in raw_sz:
