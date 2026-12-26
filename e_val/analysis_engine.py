@@ -452,7 +452,10 @@ class AnalysisEngine:
                 self._proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait(timeout=3.0)
+                try:
+                    self._proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    _LOGGER.warning("KataGo process did not exit after kill.")
         else:
             try:
                 self._proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECS)
@@ -463,7 +466,12 @@ class AnalysisEngine:
                     self._proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
-                    self._proc.wait(timeout=3.0)
+                    try:
+                        self._proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        _LOGGER.warning(
+                            "KataGo process did not exit after kill."
+                        )
 
         for stream in (self._proc.stdout, self._proc.stderr):
             if stream is not None:

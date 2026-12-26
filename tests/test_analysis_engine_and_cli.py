@@ -9,6 +9,8 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -725,3 +727,83 @@ def test_cli_warns_on_unsupported_ru_unless_overridden(
 
     assert cli.run(["--dry-run", str(absent_sgf)]) == 0
     assert "ruleset" not in capsys.readouterr().err
+
+
+class _BlockingStream:
+    """Fake text stream that blocks after initial lines until closed."""
+
+    def __init__(self, initial_lines: list[str] | None = None) -> None:
+        self._lines = list(initial_lines or [])
+        self._closed_event = threading.Event()
+        self.closed = False
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._lines
+        self._closed_event.wait(timeout=5.0)
+
+    def close(self) -> None:
+        """Marks the stream closed and wakes any blocked reader."""
+        self.closed = True
+        self._closed_event.set()
+
+
+class _HangingProc:
+    """Fake subprocess whose wait calls always raise TimeoutExpired."""
+
+    def __init__(self, *, ready: bool) -> None:
+        lines = ["ready to begin handling requests\n"] if ready else []
+        self.stdin = _BlockingStream()
+        self.stdout = _BlockingStream()
+        self.stderr = _BlockingStream(lines)
+        self.terminated = False
+        self.killed = False
+
+    def poll(self) -> None:
+        """Reports that the fake process is still alive."""
+        return
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Raises TimeoutExpired on every wait call."""
+        raise subprocess.TimeoutExpired("katago", timeout or 0.0)
+
+    def terminate(self) -> None:
+        """Records a terminate call."""
+        self.terminated = True
+
+    def kill(self) -> None:
+        """Records a kill call."""
+        self.killed = True
+
+
+def test_close_timeout_runs_cleanup_and_keeps_original_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    katago, cfg, model = _write_mock_katago(tmp_path, mode="normal")
+
+    # Fails without the fix: TimeoutExpired masked startup AnalysisEngineError.
+    startup_proc = _HangingProc(ready=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: startup_proc)
+    with pytest.raises(analysis_engine.AnalysisEngineError, match="Timed out"):
+        analysis_engine.AnalysisEngine(katago, cfg, model, startup_timeout=0.05)
+    assert startup_proc.terminated
+    assert startup_proc.killed
+    assert startup_proc.stdin.closed
+    assert startup_proc.stdout.closed
+    assert startup_proc.stderr.closed
+
+    # Fails without the fix: TimeoutExpired masked the body error on __exit__.
+    run_proc = _HangingProc(ready=True)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: run_proc)
+    with (
+        pytest.raises(
+            analysis_engine.AnalysisEngineError, match="analysis failed"
+        ),
+        analysis_engine.AnalysisEngine(katago, cfg, model) as engine,
+    ):
+        raise analysis_engine.AnalysisEngineError("analysis failed")
+    assert run_proc.terminated
+    assert run_proc.killed
+    assert run_proc.stdin.closed
+    assert run_proc.stdout.closed
+    assert run_proc.stderr.closed
+    assert not engine._stderr_thread.is_alive()
