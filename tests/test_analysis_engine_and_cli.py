@@ -807,3 +807,84 @@ def test_close_timeout_runs_cleanup_and_keeps_original_error(
     assert run_proc.stdout.closed
     assert run_proc.stderr.closed
     assert not engine._stderr_thread.is_alive()
+
+
+def test_poll_result_timeout_and_deadline(tmp_path: pathlib.Path) -> None:
+    cfg = tmp_path / "analysis.cfg"
+    model = tmp_path / "kata1-test.bin.gz"
+    cfg.write_text("# cfg\n", encoding="utf-8")
+    model.write_bytes(b"m")
+
+    ready_line = (
+        'print("ready to begin handling requests", file=sys.stderr, flush=True)'
+    )
+
+    def _make_script(name: str, body: str) -> pathlib.Path:
+        script = tmp_path / name
+        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IEXEC)
+        return script
+
+    stall_script = _make_script(
+        "stall.py",
+        textwrap.dedent(
+            f"""\
+            import sys
+            {ready_line}
+            sys.stdin.read()
+            """
+        ),
+    )
+    with analysis_engine.AnalysisEngine(stall_script, cfg, model) as engine:
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.1):
+            with pytest.raises(ValueError, match="timeout"):
+                engine.poll_result(timeout=bad)
+        # Fails without the fix: poll_result blocked with no timeout option.
+        for limit in (0.0, 0.05):
+            with pytest.raises(
+                analysis_engine.AnalysisEngineError, match="Timed out"
+            ):
+                engine.poll_result(timeout=limit)
+    assert not engine._stdout_thread.is_alive()
+
+    interim_script = _make_script(
+        "interim.py",
+        textwrap.dedent(
+            f"""\
+            import json
+            import select
+            import sys
+            {ready_line}
+            while not select.select([sys.stdin], [], [], 0.02)[0]:
+                print(json.dumps({{"isDuringSearch": True}}), flush=True)
+            """
+        ),
+    )
+    with (
+        analysis_engine.AnalysisEngine(interim_script, cfg, model) as engine,
+        pytest.raises(analysis_engine.AnalysisEngineError, match="Timed out"),
+    ):
+        engine.poll_result(timeout=0.1)
+
+    buffered_script = _make_script(
+        "buffered.py",
+        textwrap.dedent(
+            f"""\
+            import json
+            import sys
+            {ready_line}
+            lines = (
+                json.dumps({{"isDuringSearch": True}})
+                + "\\n"
+                + json.dumps({{"id": "q", "turnNumber": 0, "moveInfos": []}})
+                + "\\n"
+            )
+            sys.stdout.write(lines)
+            sys.stdout.flush()
+            sys.stdin.read()
+            """
+        ),
+    )
+    with analysis_engine.AnalysisEngine(buffered_script, cfg, model) as engine:
+        payload, _ = engine.poll_result(timeout=2.0)
+        assert payload["id"] == "q"

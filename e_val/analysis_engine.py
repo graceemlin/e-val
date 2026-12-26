@@ -9,10 +9,12 @@ import logging
 import math
 import os
 import pathlib
+import queue
 import shlex
 import shutil
 import subprocess
 import threading
+import time
 import types
 from collections.abc import Callable
 from typing import Any
@@ -192,6 +194,7 @@ class AnalysisEngine:
         resolved_model = find_model_path(model_path, resolved_katago)
 
         self._queries: dict[str, analysis_query.AnalysisQuery] = {}
+        self._stdout_queue: queue.Queue[str] = queue.Queue()
         self._stderr_lines: collections.deque[str] = collections.deque(
             maxlen=_STDERR_BUFFER_LINES
         )
@@ -231,6 +234,12 @@ class AnalysisEngine:
             daemon=True,
         )
         self._stderr_thread.start()
+        self._stdout_thread = threading.Thread(
+            target=self._drain_stdout,
+            name="katago-stdout-reader",
+            daemon=True,
+        )
+        self._stdout_thread.start()
 
         if not self._ready_event.wait(timeout=startup_timeout):
             self.close(force_terminate=True)
@@ -289,6 +298,43 @@ class AnalysisEngine:
         finally:
             self._ready_event.set()
 
+    def _drain_stdout(self) -> None:
+        """Reads KataGo stdout lines into a queue for bounded polling."""
+        stdout = self._proc.stdout
+        if stdout is None:
+            self._stdout_queue.put("")
+            return
+        try:
+            for line in stdout:
+                self._stdout_queue.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stdout_queue.put("")
+
+    def _read_stdout_line(
+        self,
+        deadline: float | None,
+        *,
+        allow_immediate: bool,
+        timeout_label: str,
+    ) -> str:
+        """Reads one line from the stdout queue before ``deadline``."""
+        if deadline is None:
+            return self._stdout_queue.get()
+        remaining = deadline - time.monotonic()
+        try:
+            if remaining <= 0:
+                if not allow_immediate:
+                    raise queue.Empty
+                return self._stdout_queue.get_nowait()
+            return self._stdout_queue.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise AnalysisEngineError(
+                f"Timed out after {timeout_label} waiting for a KataGo "
+                f"result.\n{self._format_stderr_tail()}"
+            ) from exc
+
     def _format_stderr_tail(self) -> str:
         """Formats recent KataGo stderr lines for error diagnostics."""
         with self._stderr_lock:
@@ -324,12 +370,20 @@ class AnalysisEngine:
                 f"{self._format_stderr_tail()}"
             ) from exc
 
-    def poll_result(self) -> tuple[dict[str, Any], int | None]:
+    def poll_result(
+        self, timeout: float | None = None
+    ) -> tuple[dict[str, Any], int | None]:
         """Reads stdout until the next final KataGo analysis result arrives.
 
         Warnings and intermediate ``isDuringSearch`` updates are logged and
         skipped automatically. Error responses raise
         :class:`AnalysisEngineError`.
+
+        Args:
+            timeout: Optional maximum seconds to wait for a final result.
+                ``None`` waits with no limit. When the deadline expires, unread
+                lines in the queue stay unread, so ``timeout=0`` can time out
+                if an interim line sits before the final result.
 
         Returns:
             A pair ``(payload, completed_game_turn)`` where
@@ -337,15 +391,32 @@ class AnalysisEngine:
             for responses not tied to a registered query turn).
 
         Raises:
-            AnalysisEngineError: If KataGo exits unexpectedly or reports an
-                error.
+            ValueError: If ``timeout`` is negative or not finite.
+            AnalysisEngineError: If KataGo exits unexpectedly, times out, or
+                reports an error.
         """
-        stdout = self._proc.stdout
-        if stdout is None:
+        deadline: float | None = None
+        timeout_label = ""
+        if timeout is not None:
+            if not math.isfinite(timeout) or timeout < 0:
+                raise ValueError(
+                    "timeout must be a finite non-negative number, "
+                    f"got {timeout!r}."
+                )
+            deadline = time.monotonic() + timeout
+            timeout_label = f"{timeout:g}s"
+        if self._proc.stdout is None:
             raise AnalysisEngineError("KataGo stdout pipe is unavailable.")
+        allow_immediate = True
         while True:
-            line = stdout.readline()
+            line = self._read_stdout_line(
+                deadline,
+                allow_immediate=allow_immediate,
+                timeout_label=timeout_label,
+            )
+            allow_immediate = False
             if line == "":
+                self._stdout_queue.put("")
                 exit_code = self._reap_exit_code()
                 raise AnalysisEngineError(
                     f"KataGo closed stdout unexpectedly "
@@ -479,3 +550,4 @@ class AnalysisEngine:
                     stream.close()
 
         self._stderr_thread.join(timeout=1.0)
+        self._stdout_thread.join(timeout=1.0)
