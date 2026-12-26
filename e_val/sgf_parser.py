@@ -1001,15 +1001,12 @@ def _extract_main_line(
     sgf_game: sgf.Sgf_game,
     metadata: GameMetadata,
     warnings: list[str],
-) -> tuple[
-    tuple[tuple[board.Color, board.Point], ...],
-    board.Color,
-    tuple[Move, ...],
-    tuple[int, ...],
-    tuple[NodeEvent, ...],
-    int | None,
-]:
-    """Walks the main sequence, building setup stones, moves, and turn maps."""
+    *,
+    encoding: str,
+    game_index: int,
+    coarse_game: Any,
+) -> ParsedGame:
+    """Walks the main sequence and builds a :class:`ParsedGame`."""
     main_sequence = sgf_game.get_main_sequence()
     initial_board = board.Board(metadata.board_size)
     moves: list[Move] = []
@@ -1061,56 +1058,36 @@ def _extract_main_line(
             )
         )
 
-        if not moves:
+        if not moves and (node_move is None or idx == 0):
+            if has_setup:
+                initial_board.apply_setup(black_setup, white_setup, empty_setup)
+            pl_value = _parse_pl_property(node, warnings)
+            if pl_value is not None:
+                explicit_player = pl_value
             if node_move is None:
-                if has_setup:
-                    initial_board.apply_setup(
-                        black_setup, white_setup, empty_setup
-                    )
-                pl_value = _parse_pl_property(node, warnings)
-                if pl_value is not None:
-                    explicit_player = pl_value
                 turn_node_indices[0] = idx
-            elif idx == 0:
-                # Root node contains both optional setup/PL and the first move;
-                # turn 0 represents the board before the root move.
-                if has_setup:
-                    initial_board.apply_setup(
-                        black_setup, white_setup, empty_setup
-                    )
-                pl_value = _parse_pl_property(node, warnings)
-                if pl_value is not None:
-                    explicit_player = pl_value
+            else:
+                # Root node holds move 1; turn 0 is the board before it.
                 turn_node_indices[0] = -1
                 warnings.append(
                     "Root node contains a move property directly; turn 0 "
                     "represents the position before the root move."
                 )
-                moves.append(node_move)
-                turn_node_indices.append(idx)
+        elif has_setup and first_midgame_setup_node is None:
+            first_midgame_setup_node = idx
+            if not moves:
+                # Do not leak setup on a non-root first move into turn 0.
+                detail = "mixes setup stones (AB/AW/AE) with a move"
             else:
-                # Non-root node with the first move: do not bleed its setup/PL
-                # back into turn 0. Treat setup on this node as mid-game setup.
-                if has_setup and first_midgame_setup_node is None:
-                    first_midgame_setup_node = idx
-                    warnings.append(
-                        f"Node {idx} mixes setup stones (AB/AW/AE) with a "
-                        "move; turns at or after this node will flatten board "
-                        "state into initialStones for KataGo."
-                    )
-                moves.append(node_move)
-                turn_node_indices.append(idx)
-        else:
-            if has_setup and first_midgame_setup_node is None:
-                first_midgame_setup_node = idx
-                warnings.append(
-                    f"Node {idx} contains mid-game setup stones (AB/AW/AE); "
-                    "turns at or after this node will flatten board state "
-                    "into initialStones for KataGo."
-                )
-            if node_move is not None:
-                moves.append(node_move)
-                turn_node_indices.append(idx)
+                detail = "contains mid-game setup stones (AB/AW/AE)"
+            warnings.append(
+                f"Node {idx} {detail}; turns at or after this node will "
+                "flatten board state into initialStones for KataGo."
+            )
+
+        if node_move is not None:
+            moves.append(node_move)
+            turn_node_indices.append(idx)
 
     black_init, white_init = initial_board.occupied_points()
     initial_stones = tuple(
@@ -1129,13 +1106,18 @@ def _extract_main_line(
     else:
         initial_player = board.BLACK
 
-    return (
-        initial_stones,
-        initial_player,
-        tuple(moves),
-        tuple(turn_node_indices),
-        tuple(node_events),
-        first_midgame_setup_node,
+    return ParsedGame(
+        metadata=metadata,
+        initial_stones=initial_stones,
+        initial_player=initial_player,
+        moves=tuple(moves),
+        turn_node_indices=tuple(turn_node_indices),
+        node_events=tuple(node_events),
+        first_midgame_setup_node=first_midgame_setup_node,
+        encoding=encoding,
+        game_index=game_index,
+        warnings=tuple(warnings),
+        _coarse_game=coarse_game,
     )
 
 
@@ -1219,27 +1201,13 @@ def parse_sgf_bytes(raw_bytes: bytes, *, game_index: int = 0) -> ParsedGame:
     metadata = _extract_metadata(
         sgf_game.get_root(), board_size, encoding, warnings
     )
-    (
-        initial_stones,
-        initial_player,
-        moves,
-        turn_node_indices,
-        node_events,
-        first_midgame_setup_node,
-    ) = _extract_main_line(sgf_game, metadata, warnings)
-
-    return ParsedGame(
-        metadata=metadata,
-        initial_stones=initial_stones,
-        initial_player=initial_player,
-        moves=moves,
-        turn_node_indices=turn_node_indices,
-        node_events=node_events,
-        first_midgame_setup_node=first_midgame_setup_node,
+    return _extract_main_line(
+        sgf_game,
+        metadata,
+        warnings,
         encoding=encoding,
         game_index=game_index,
-        warnings=tuple(warnings),
-        _coarse_game=cached_coarse,
+        coarse_game=cached_coarse,
     )
 
 
