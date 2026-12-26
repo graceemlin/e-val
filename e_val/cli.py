@@ -236,7 +236,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     engine_group.add_argument(
         "--startup-timeout",
         type=float,
-        default=120.0,
+        default=analysis_engine.DEFAULT_STARTUP_TIMEOUT_SECS,
         help="Seconds to wait for KataGo to become ready before aborting.",
     )
 

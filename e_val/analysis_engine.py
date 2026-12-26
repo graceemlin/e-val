@@ -24,7 +24,7 @@ from e_val import analysis_query
 _LOGGER = logging.getLogger(__name__)
 
 _READY_SENTINEL = "ready to begin handling requests"
-_DEFAULT_STARTUP_TIMEOUT_SECS = 120.0
+DEFAULT_STARTUP_TIMEOUT_SECS = 120.0
 MAX_STARTUP_TIMEOUT_SECS = 86400.0
 _SHUTDOWN_TIMEOUT_SECS = 5.0
 _STDERR_BUFFER_LINES = 50
@@ -172,7 +172,7 @@ class AnalysisEngine:
         config_path: str | pathlib.Path,
         model_path: str | pathlib.Path | None = None,
         *,
-        startup_timeout: float = _DEFAULT_STARTUP_TIMEOUT_SECS,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECS,
     ) -> None:
         if (
             not math.isfinite(startup_timeout)
@@ -501,6 +501,17 @@ class AnalysisEngine:
             ):
                 on_turn_complete(completed_turn)
 
+    def _terminate_process(self) -> None:
+        """Sends SIGTERM, then escalates to SIGKILL if KataGo stays alive."""
+        for signal_proc in (self._proc.terminate, self._proc.kill):
+            signal_proc()
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                continue
+            return
+        _LOGGER.warning("KataGo process did not exit after kill.")
+
     def close(self, *, force_terminate: bool = False) -> None:
         """Shuts down the KataGo subprocess cleanly.
 
@@ -518,31 +529,13 @@ class AnalysisEngine:
                 self._proc.stdin.close()
 
         if force_terminate and self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                try:
-                    self._proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    _LOGGER.warning("KataGo process did not exit after kill.")
+            self._terminate_process()
         else:
             try:
                 self._proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECS)
             except subprocess.TimeoutExpired:
                 _LOGGER.warning("Terminating unresponsive KataGo process.")
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    self._proc.kill()
-                    try:
-                        self._proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        _LOGGER.warning(
-                            "KataGo process did not exit after kill."
-                        )
+                self._terminate_process()
 
         for stream in (self._proc.stdout, self._proc.stderr):
             if stream is not None:
