@@ -48,50 +48,33 @@ automatically).
 
 ## Usage
 
-Run via the installed `e-val` command, `python3 -m e_val`, or directly with
+Run using the installed `e-val` command, `python3 -m e_val`, or directly with
 `python3 e-val.py`:
 
 ```bash
 # Inspect an SGF without launching KataGo
-python3 e-val.py --dry-run game.sgf
+e-val --dry-run game.sgf
 
 # Analyze specific moves and inclusive ranges
-python3 e-val.py game.sgf 15 30 45-50 -o output/
+e-val game.sgf 15 30 45-50 -o output/
 
 # Analyze every move in a game with a visit cap and truncated SGFs
-python3 e-val.py -f -t --max-visits 200 --max-variations 5 game.sgf -o study/
+e-val -f -t --max-visits 200 --max-variations 5 game.sgf -o study/
 
 # Export variations as Anki deck files
-python3 e-val.py -v -t game.sgf 42 88 -o anki_decks/
+e-val -v -t game.sgf 42 88 -o anki_decks/
 
 # Override rules, komi, and KataGo paths
-python3 e-val.py -r chinese --komi 7.5 -k /usr/local/bin/katago \
+e-val -r chinese --komi 7.5 -k /usr/local/bin/katago \
   -a ./analysis.cfg -m ./model.bin.gz game.sgf 20
 ```
 
-Run `python3 e-val.py -h` to see all available options:
+Run `e-val -h` to see all options. Turn `0` analyzes the initial position
+before move 1, `-v` exports Anki decks, and `--outDir` is an alias for
+`--out-dir`.
 
-| Option | Description |
-| --- | --- |
-| `sgf_file` | Input SGF file to analyze |
-| `move ...` | Move numbers or ranges (`10`, `10-20`, `10-20:2`; `0` = initial position) |
-| `-f, --full-game` | Analyze turns `1..N` (or turn `0` if empty); cannot be combined with explicit `move` args |
-| `-r, --rules RULES` | Override KataGo ruleset (`japanese`, `chinese`, `chinese-ogs`, `chinese-kgs`, `tromp-taylor`, `korean`, `stone-scoring`, `aga`, `bga`, `new-zealand`, `ancient-area`, `ancient-territory`). Inferred from SGF `RU` or defaults to `japanese` |
-| `--komi KOMI` | Override komi (integer or half-integer in `[-150, 150]`). Uses SGF `KM` when valid |
-| `--game-index N` | Select a game from a multi-game SGF collection (default: `0`) |
-| `-k, --katago PATH` | Path to KataGo executable (default: `./katago_bin/katago`, falling back to `PATH`) |
-| `-a, --analysis-config PATH` | Path to KataGo analysis `.cfg` file (default: `./katago_bin/analysis_example.cfg`, falling back to KataGo's directory) |
-| `-m, --model PATH` | Path to KataGo model (auto-detected if omitted) |
-| `--max-visits N` | Override KataGo `maxVisits` per turn |
-| `--pv-len N` | Override KataGo `analysisPVLen` |
-| `--startup-timeout SECS` | Seconds to wait for KataGo startup readiness (default: `120.0`) |
-| `-o, --out-dir DIR` | Output directory, created automatically (default: `.`; `--outDir` alias supported) |
-| `-v, --anki` | Export Anki deck `*_deck.txt` files (one SGF per line) |
-| `-t, --truncate` | Flatten moves prior to each analyzed turn into root setup stones |
-| `--max-variations N` | Limit number of exported variations per turn |
-| `--min-visits N` | Only export variations with at least this many visits |
-| `--dry-run` | Parse SGF and show summary without launching KataGo |
-| `--verbose / --quiet` | Increase or suppress diagnostic output |
+Exported winrates and score leads use KataGo's configured
+`reportAnalysisWinratesAs` perspective.
 
 ## Development
 
@@ -101,5 +84,6 @@ Install development tools and run the test suite and linters:
 pip install -e ".[dev]"
 pytest
 ruff check .
+ruff format --check .
 mypy e_val
 ```
