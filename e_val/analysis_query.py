@@ -124,6 +124,12 @@ def _unset_properties(node: Any, prop_ids: Iterable[str]) -> None:
             node.unset(prop_id)
 
 
+def _delete_children(node: Any) -> None:
+    """Deletes all child nodes of an ``sgfmill`` node."""
+    for child in list(node):
+        child.delete()
+
+
 def _validate_filename_stem(filename_stem: str) -> None:
     """Checks that ``filename_stem`` is a single filename without separators."""
     if (
@@ -436,6 +442,16 @@ class AnalysisQuery:
                 break
         return points
 
+    def _set_root_setup(
+        self, root: Any, turn: int, *, include_last_move: bool
+    ) -> None:
+        """Sets ``root`` setup stones from the board state at ``turn``."""
+        state = self.game.parsed.board_at_turn(
+            turn, include_last_move=include_last_move
+        )
+        black_setup, white_setup = state.occupied_points()
+        root.set_setup_stones(black_setup, white_setup)
+
     def _prepare_target_node(
         self, export_game: Any, turn: int, *, truncate: bool
     ) -> Any:
@@ -444,48 +460,29 @@ class AnalysisQuery:
         main_sequence = export_game.get_main_sequence()
         node_index = self.game.parsed.turn_node_indices[turn]
 
-        if node_index < 0:
-            # Turn 0 precedes a move stored directly on the root node.
-            _unset_properties(root, ("B", "W"))
+        if turn == 0 or node_index < 0:
+            if node_index < 0:
+                # Turn 0 precedes a move stored directly on the root node.
+                _unset_properties(root, ("B", "W"))
             if truncate:
-                state = self.game.parsed.board_at_turn(
-                    0, include_last_move=True
-                )
-                black_setup, white_setup = state.occupied_points()
-                root.set_setup_stones(black_setup, white_setup)
-            for child in list(root):
-                child.delete()
-            return root
-
-        if turn == 0:
-            if truncate:
-                state = self.game.parsed.board_at_turn(
-                    0, include_last_move=True
-                )
-                black_setup, white_setup = state.occupied_points()
-                root.set_setup_stones(black_setup, white_setup)
-                for child in list(root):
-                    child.delete()
-                return root
-            target_node = main_sequence[node_index]
-            for child in list(target_node):
-                child.delete()
+                self._set_root_setup(root, 0, include_last_move=True)
+            target_node = (
+                root
+                if truncate or node_index < 0
+                else main_sequence[node_index]
+            )
+            _delete_children(target_node)
             return target_node
 
         if node_index == 0:
             # Move 1 was stored directly on the root node.
-            for child in list(root):
-                child.delete()
+            _delete_children(root)
             if not truncate:
                 return root
             # Separate root setup from move 1 into a child node for clean FF[4].
             move_color, move_point = root.get_move()
-            pre_board = self.game.parsed.board_at_turn(
-                turn, include_last_move=False
-            )
-            black_setup, white_setup = pre_board.occupied_points()
             _unset_properties(root, ("B", "W"))
-            root.set_setup_stones(black_setup, white_setup)
+            self._set_root_setup(root, turn, include_last_move=False)
             if move_color is not None:
                 root.set("PL", move_color)
                 move_node = root.new_child()
@@ -495,13 +492,9 @@ class AnalysisQuery:
 
         target_node = main_sequence[node_index]
         if truncate:
-            pre_board = self.game.parsed.board_at_turn(
-                turn, include_last_move=False
-            )
-            black_setup, white_setup = pre_board.occupied_points()
             _unset_properties(root, ("B", "W"))
             _unset_properties(target_node, ("AB", "AW", "AE"))
-            root.set_setup_stones(black_setup, white_setup)
+            self._set_root_setup(root, turn, include_last_move=False)
             if target_node.parent is not root:
                 target_node.reparent(root)
             for child in list(root):
@@ -511,8 +504,7 @@ class AnalysisQuery:
             if move_color is not None:
                 root.set("PL", move_color)
 
-        for child in list(target_node):
-            child.delete()
+        _delete_children(target_node)
         return target_node
 
     def generate_sgfs_for_turn(
@@ -584,19 +576,6 @@ class AnalysisQuery:
         # Ensure serialized output is UTF-8 regardless of source charset.
         root.set("CA", "UTF-8")
 
-        if not one_per_variation:
-            for move_info in move_infos:
-                pv_points = self._extract_pv_points(move_info)
-                if not pv_points:
-                    continue
-                self._append_variation(
-                    target_node,
-                    pv_points,
-                    to_play,
-                    _format_variation_comment(move_info, root_info),
-                )
-            return [export_game.serialise()]
-
         anki_entries: list[bytes] = []
         for move_info in move_infos:
             pv_points = self._extract_pv_points(move_info)
@@ -608,10 +587,14 @@ class AnalysisQuery:
                 to_play,
                 _format_variation_comment(move_info, root_info),
             )
-            raw_sgf = export_game.serialise(wrap=None)
-            anki_entries.append(_sanitize_anki_line(raw_sgf))
-            variation_base.delete()
-        return anki_entries
+            if one_per_variation:
+                raw_sgf = export_game.serialise(wrap=None)
+                anki_entries.append(_sanitize_anki_line(raw_sgf))
+                variation_base.delete()
+
+        if one_per_variation:
+            return anki_entries
+        return [export_game.serialise()]
 
     @staticmethod
     def _append_variation(
