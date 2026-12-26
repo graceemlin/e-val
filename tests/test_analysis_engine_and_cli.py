@@ -700,3 +700,28 @@ def test_model_selection_summary_and_ambiguous_warning(
     assert str(model_two) in multi_out.err
     assert "-m/--model" in multi_out.err
     assert "weakest" not in multi_out.err.lower()
+
+
+def test_cli_warns_on_unsupported_ru_unless_overridden(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unknown_sgf = tmp_path / "unknown.sgf"
+    unknown_sgf.write_bytes(b"(;GM[1]SZ[9]RU[Ing];B[ee])")
+    known_sgf = tmp_path / "known.sgf"
+    known_sgf.write_bytes(b"(;GM[1]SZ[9]RU[chinese];B[ee])")
+    absent_sgf = tmp_path / "absent.sgf"
+    absent_sgf.write_bytes(b"(;GM[1]SZ[9];B[ee])")
+
+    assert cli.run(["--dry-run", str(unknown_sgf)]) == 0
+    err = capsys.readouterr().err
+    assert "RU[Ing]" in err
+    assert "--rules" in err
+
+    assert cli.run(["--dry-run", "--rules", "chinese", str(unknown_sgf)]) == 0
+    assert "RU[Ing]" not in capsys.readouterr().err
+
+    assert cli.run(["--dry-run", str(known_sgf)]) == 0
+    assert "ruleset" not in capsys.readouterr().err
+
+    assert cli.run(["--dry-run", str(absent_sgf)]) == 0
+    assert "ruleset" not in capsys.readouterr().err

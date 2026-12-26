@@ -579,8 +579,15 @@ def run(argv: Sequence[str] | None = None) -> int:
             game_index=args.game_index,
         )
 
+        rules_raw = game.metadata.rules_raw
+        suppressed_rules_warning = (
+            sgf_parser.format_unsupported_rules_warning(rules_raw)
+            if args.rules is not None and rules_raw is not None
+            else None
+        )
         for warning in game.parsed.warnings:
-            _LOGGER.warning("%s", warning)
+            if warning != suppressed_rules_warning:
+                _LOGGER.warning("%s", warning)
 
         if args.dry_run:
             dry_turns = (

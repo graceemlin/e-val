@@ -432,3 +432,22 @@ def test_corrupted_sgf_error_cases(tmp_path: pathlib.Path) -> None:
 
     with pytest.raises(sgf_parser.SgfParseError, match="not a file"):
         sgf_parser.load_sgf(tmp_path)
+
+
+def test_rules_warnings_for_known_unknown_and_absent_ru() -> None:
+    # Fails without the fix: unknown RU values emitted no parse warning.
+    for unknown in ("Ing", "GOE", "Chinese (KGS)"):
+        parsed = sgf_parser.parse_sgf_bytes(
+            f"(;GM[1]RU[{unknown}]SZ[9];B[ee])".encode()
+        )
+        assert parsed.metadata.inferred_rules is None
+        assert any(f"RU[{unknown}]" in w for w in parsed.warnings)
+
+    for no_warn in (
+        b"(;GM[1]RU[chinese]SZ[9];B[ee])",
+        b"(;GM[1]RU[]SZ[9];B[ee])",
+        b"(;GM[1]RU[   ]SZ[9];B[ee])",
+        b"(;GM[1]SZ[9];B[ee])",
+    ):
+        parsed_ok = sgf_parser.parse_sgf_bytes(no_warn)
+        assert not any("ruleset" in w for w in parsed_ok.warnings)

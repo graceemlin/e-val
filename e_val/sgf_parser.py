@@ -995,6 +995,14 @@ def _parse_pl_property(node: Any, warnings: list[str]) -> board.Color | None:
     return None
 
 
+def format_unsupported_rules_warning(rules_raw: str) -> str:
+    """Formats the warning for an unsupported SGF ``RU`` value."""
+    return (
+        f"Unsupported SGF ruleset RU[{rules_raw}]; defaulting to "
+        "japanese (use --rules to override)."
+    )
+
+
 def _extract_metadata(
     root: Any,
     board_size: int,
@@ -1003,6 +1011,9 @@ def _extract_metadata(
 ) -> GameMetadata:
     """Extracts normalized :class:`GameMetadata` from an SGF root node."""
     rules_raw = _get_optional_text(root, "RU")
+    inferred_rules = infer_katago_rules(rules_raw)
+    if rules_raw is not None and inferred_rules is None:
+        warnings.append(format_unsupported_rules_warning(rules_raw))
     return GameMetadata(
         board_size=board_size,
         black_player=_get_optional_text(root, "PB"),
@@ -1012,7 +1023,7 @@ def _extract_metadata(
         komi=_parse_komi(root, warnings),
         handicap=_parse_handicap(root, warnings),
         rules_raw=rules_raw,
-        inferred_rules=infer_katago_rules(rules_raw),
+        inferred_rules=inferred_rules,
         charset=encoding.upper(),
         game_name=_get_optional_text(root, "GN"),
         result=_get_optional_text(root, "RE"),
