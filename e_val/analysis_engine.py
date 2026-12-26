@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import pathlib
 import shlex
 import shutil
@@ -38,8 +39,19 @@ class AnalysisEngineError(RuntimeError):
     """Raised when KataGo cannot start, crashes, or returns an error."""
 
 
+def _is_explicit_path(path_str: str) -> bool:
+    """Returns True if ``path_str`` contains a path separator."""
+    separators: tuple[str | None, ...] = ("/", os.sep, os.altsep)
+    return any(sep in path_str for sep in separators if sep)
+
+
 def resolve_katago_executable(katago_path: str | pathlib.Path) -> str:
     """Resolves a KataGo executable path or command on ``PATH``.
+
+    ``pathlib.Path`` objects and strings that contain a path separator resolve
+    as explicit paths to an absolute path without symlink resolution. Bare
+    strings search ``PATH`` and do not check the current working directory on
+    POSIX.
 
     Args:
         katago_path: Explicit path to the KataGo binary or executable name.
@@ -51,12 +63,14 @@ def resolve_katago_executable(katago_path: str | pathlib.Path) -> str:
         AnalysisEngineError: If the executable cannot be found.
     """
     path_str = str(katago_path)
-    candidate = pathlib.Path(path_str)
-    if candidate.is_file():
-        return str(candidate)
-    which_match = shutil.which(path_str)
-    if which_match:
-        return which_match
+    if isinstance(katago_path, pathlib.Path) or _is_explicit_path(path_str):
+        candidate = pathlib.Path(path_str)
+        if candidate.is_file():
+            return str(candidate.absolute())
+    else:
+        which_match = shutil.which(path_str)
+        if which_match:
+            return str(pathlib.Path(which_match).absolute())
     raise AnalysisEngineError(
         f"KataGo executable not found at {path_str!r}. "
         "Download KataGo and pass -k/--katago pointing to the binary."

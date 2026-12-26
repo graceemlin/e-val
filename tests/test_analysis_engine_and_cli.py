@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+from typing import Any
 
 import pytest
 from sgfmill import sgf
@@ -451,3 +452,129 @@ def test_entrypoint_script_and_module_execution_from_tmp(
     )
     assert res_mod.returncode == 0
     assert "9x9" in res_mod.stdout
+
+
+def test_resolve_katago_path_explicit_bare_collision_and_default(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd_dir = tmp_path / "cwd"
+    path_dir = tmp_path / "path_bin"
+    cwd_dir.mkdir()
+    path_dir.mkdir()
+    cwd_bin = cwd_dir / "katago"
+    path_bin = path_dir / "katago"
+    cwd_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    path_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    cwd_bin.chmod(cwd_bin.stat().st_mode | stat.S_IEXEC)
+    path_bin.chmod(path_bin.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.setenv("PATH", str(path_dir))
+
+    # Fails without the fix: "./katago" dropped "./" and "katago" ran cwd.
+    assert analysis_engine.resolve_katago_executable("./katago") == str(cwd_bin)
+    from_path_obj = analysis_engine.resolve_katago_executable(
+        pathlib.Path("./katago")
+    )
+    assert from_path_obj == str(cwd_bin)
+    assert analysis_engine.resolve_katago_executable("katago") == str(path_bin)
+
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(analysis_engine.AnalysisEngineError, match="not found"):
+        analysis_engine.resolve_katago_executable("katago")
+
+    # Default path prefers ./katago_bin/katago and falls back to PATH.
+    monkeypatch.setenv("PATH", str(path_dir))
+    resolved = cli._resolve_default_katago_path(cli.DEFAULT_KATAGO_PATH)
+    assert resolved == str(path_bin)
+    default_dir = cwd_dir / "katago_bin"
+    default_dir.mkdir()
+    default_bin = default_dir / "katago"
+    default_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    resolved = cli._resolve_default_katago_path(cli.DEFAULT_KATAGO_PATH)
+    assert resolved == str(default_bin)
+
+    default_bin.unlink()
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(
+        analysis_engine.AnalysisEngineError, match="katago_bin/katago"
+    ):
+        cli._resolve_default_katago_path(cli.DEFAULT_KATAGO_PATH)
+
+
+def test_cli_shares_resolved_katago_for_config_model_and_symlink(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    src_script, _, _ = _write_mock_katago(src_dir, mode="normal")
+    work_dir = tmp_path / "work"
+    path_dir = tmp_path / "path_bin"
+    real_dir = tmp_path / "real_bin"
+    link_dir = work_dir / "link_bin"
+    for directory in (work_dir, path_dir, real_dir, link_dir):
+        directory.mkdir(parents=True)
+
+    path_bin = path_dir / "katago"
+    path_bin.write_bytes(src_script.read_bytes())
+    path_bin.chmod(path_bin.stat().st_mode | stat.S_IEXEC)
+    path_cfg = path_dir / "analysis_example.cfg"
+    path_cfg.write_text("# cfg\n", encoding="utf-8")
+    (path_dir / "kata1-b18-path.bin.gz").write_bytes(b"m")
+
+    real_bin = real_dir / "katago"
+    real_bin.write_bytes(src_script.read_bytes())
+    real_bin.chmod(real_bin.stat().st_mode | stat.S_IEXEC)
+    link_bin = link_dir / "katago"
+    link_bin.symlink_to(real_bin)
+    link_cfg = link_dir / "analysis_example.cfg"
+    link_cfg.write_text("# link cfg\n", encoding="utf-8")
+    link_model = link_dir / "kata1-b18-link.bin.gz"
+    link_model.write_bytes(b"m")
+
+    sgf_file = work_dir / "game.sgf"
+    sgf_file.write_bytes(b"(;GM[1]SZ[9];B[ee])")
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("PATH", str(path_dir))
+
+    # Fails without the fix: bare "katago" missed sibling config on PATH.
+    resolved_exec = cli._resolve_default_katago_path("katago")
+    resolved_cfg = cli._resolve_default_config_path(
+        cli.DEFAULT_ANALYSIS_CONFIG, resolved_exec
+    )
+    assert resolved_cfg == str(path_cfg)
+    rc_path = cli.run(
+        ["-k", "katago", "-o", "out1", "--quiet", "game.sgf", "1"]
+    )
+    assert rc_path == 0
+
+    launched: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def _record_popen(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        launched.append(cmd)
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _record_popen)
+    rc_link = cli.run(
+        [
+            "-k",
+            "./link_bin/katago",
+            "-o",
+            "out2",
+            "--quiet",
+            "game.sgf",
+            "1",
+        ]
+    )
+    assert rc_link == 0
+    assert launched == [
+        [
+            str(link_bin),
+            "analysis",
+            "-config",
+            str(link_cfg),
+            "-model",
+            str(link_model),
+        ]
+    ]

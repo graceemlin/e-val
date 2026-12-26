@@ -354,15 +354,15 @@ def _format_game_summary(
 
 
 def _resolve_default_katago_path(katago_arg: str) -> str:
-    """Falls back to ``katago`` on PATH when the default path is absent."""
+    """Resolves the KataGo executable path with a ``PATH`` default fallback."""
     if (
         katago_arg == DEFAULT_KATAGO_PATH
         and not pathlib.Path(katago_arg).is_file()
     ):
         on_path = shutil.which("katago")
         if on_path:
-            return on_path
-    return katago_arg
+            return str(pathlib.Path(on_path).absolute())
+    return analysis_engine.resolve_katago_executable(katago_arg)
 
 
 def _resolve_default_config_path(config_arg: str, katago_exec: str) -> str:
